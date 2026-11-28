@@ -7,7 +7,7 @@ class ConsistencyTerm:
     """Computes the weighted consistency loss for a batch, updates the memory,
     and tracks the running average inconsistency (the number to report)."""
 
-    def __init__(self, label_order, lam=0.1, warmup_steps=500, log_every=100):
+    def __init__(self, label_order, lam=0.1, warmup_steps=100, log_every=100):
         # Store the labels in the order used by the model.
         self.label_order = list(label_order)
 
@@ -78,4 +78,4 @@ class ConsistencyTerm:
 
         # Return the consistency loss multiplied by its current weight.
         # This is the value that can be added to the main training loss.
-        return weight * term
+        return weight * term * n
