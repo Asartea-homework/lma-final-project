@@ -16,6 +16,11 @@
     },
     "classification": {
     },
+    "classification_cons": {
+      "cons_lambda": 0.1,
+      "cons_warmup_steps": 100,
+      "cons_log_every": 100
+    },
     "dependency": {
       "arc_representation_dim": 768,
       "tag_representation_dim": 256,
@@ -79,4 +84,3 @@
     }
   }
 }
-
