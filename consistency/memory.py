@@ -39,7 +39,7 @@ class PredictionMemory:
             return self.probs[:0], torch.zeros(0)
 
         # Make sure memory is large enough to hold the highest index.
-        self._ensure(int(idx.max().item()) + 1)
+        self._ensure(max(int(idx.max().item()) + 1, 1))
 
         # Replace negative indices with 0 temporarily.
         # This prevents invalid indexing when retrieving probabilities.
@@ -63,7 +63,7 @@ class PredictionMemory:
             return
 
         # Make sure memory is large enough for the highest instance index.
-        self._ensure(int(idx.max().item()) + 1)
+        self._ensure(max(int(idx.max().item()) + 1, 1))
 
         # Create a mask that identifies valid indices
         ok = idx >= 0

@@ -59,3 +59,8 @@ def test_term_zero_lambda_and_memory_fill():
     assert t(logits, idx, partner).item() == 0.0     # lam = 0
     t.lam = 1.0
     assert t(logits, idx, partner).item() >= 0.0
+
+def test_memory_lookup_all_minus_one_on_empty_memory():
+    mem = PredictionMemory(4)
+    probs, mask = mem.lookup(torch.tensor([-1, -1]))
+    assert mask.tolist() == [0.0, 0.0]
