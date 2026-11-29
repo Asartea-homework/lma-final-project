@@ -10,13 +10,12 @@
             "nli": {
                 "column_idx": 6,
                 "task_type": "classification",
-                "metric": "hardcons",
+                "metric": "f1_macro",
                 "additional_metrics": [
-                    "f1_macro",
                     "accuracy",
                     "softcons"
-                ],
+                ]
             }
         }
-    },
+    }
 }

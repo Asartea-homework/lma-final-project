@@ -1,7 +1,7 @@
 {
-    "SEMEVAL-BASQUE": {
-        "train_data_path": "final-data/train/dico_nli_train_track3_participant_labeled.tsv",
-        "dev_data_path": "final-data/dev/dico_nli_dev_track3_participant_labeled.tsv",
+    "SEMEVAL-MULTI": {
+        "train_data_path": "final-data/train/dico_nli_train_track4_participant_labeled.tsv",
+        "dev_data_path": "final-data/dev/dico_nli_dev_track4_participant_labeled.tsv",
         "sent_idxs": [
             4,
             5
@@ -14,9 +14,9 @@
             }
         }
     },
-    "SEMEVAL-BASQUE-COLLAPSED": {
-        "train_data_path": "final-data/train/dico_nli_train_track3_participant_labeled_collapsed.tsv",
-        "dev_data_path": "final-data/dev/dico_nli_dev_track3_participant_labeled_collapsed.tsv",
+    "SEMEVAL-MULTI-COLLAPSED": {
+        "train_data_path": "final-data/train/dico_nli_train_track4_participant_labeled_collapsed.tsv",
+        "dev_data_path": "final-data/dev/dico_nli_dev_track4_participant_labeled_collapsed.tsv",
         "sent_idxs": [
             4,
             5
@@ -28,5 +28,5 @@
                 "metric": "f1_macro"
             }
         }
-    },
+    }
 }
