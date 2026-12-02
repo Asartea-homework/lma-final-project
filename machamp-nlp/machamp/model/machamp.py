@@ -158,6 +158,10 @@ class MachampModel(torch.nn.Module):
 
             if task_type == "classification":
                 decoder_type = MachampClassificationDecoder
+                # CONSISTENCY HOOK: use our decoder when the task config sets cons_lambda > 0
+                if float(self.dataset_configs[dataset]["tasks"][task].get("cons_lambda", 0.0)) > 0.0:
+                    from consistency.decoder import ConsistencyClassificationDecoder
+                    decoder_type = ConsistencyClassificationDecoder
             elif task_type == "probdistr":
                 decoder_type = MachampProbdistributionDecoder
             elif task_type in ["seq", "string2string", "tok"]:

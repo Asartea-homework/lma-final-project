@@ -1,0 +1,721 @@
+]633;E;for f in machamp-nlp/machamp/model/classification_decoder.py machamp-nlp/machamp/model/machamp_decoder.py machamp-nlp/machamp/metrics/hardcons.py machamp-nlp/machamp/data/machamp_instance.py machamp-nlp/machamp/readers/read_classification.py;74efa987-3da4-433c-b994-b89195316346]633;C=================== machamp-nlp/machamp/model/classification_decoder.py ===================
+import torch
+import torch.nn.functional as F
+
+from machamp.model.machamp_decoder import MachampDecoder
+
+
+class MachampClassificationDecoder(MachampDecoder, torch.nn.Module):
+    def __init__(
+        self,
+        task,
+        vocabulary,
+        input_dim,
+        device,
+        loss_weight: float = 1.0,
+        decoder_dropout: float = 0.0,
+        topn: int = 1,
+        metric: str = "accuracy",
+        **kwargs,
+    ):
+        super().__init__(task, vocabulary, loss_weight, metric, device, **kwargs)
+
+        self.nlabels = len(self.vocabulary.get_vocab(task))
+        self.hidden_to_label = torch.nn.Linear(input_dim, self.nlabels)
+        self.hidden_to_label.to(device)
+        self.loss_function = torch.nn.CrossEntropyLoss(
+            reduction="sum", ignore_index=-100
+        )
+        self.topn = topn
+
+        self.decoder_dropout = torch.nn.Dropout(decoder_dropout)
+        self.decoder_dropout.to(device)
+
+    def forward(self, mlm_out, mask, gold=None, full_data=None):
+        if self.decoder_dropout.p > 0.0:
+            mlm_out = self.decoder_dropout(mlm_out)
+
+        logits = self.hidden_to_label(mlm_out)
+        out_dict = {"logits": logits}
+        if type(gold) != type(None):
+            maxes = torch.add(torch.argmax(logits[:, 1:], 1), 1)
+            self.metric.score(
+                maxes,
+                gold,
+                self.vocabulary.inverse_namespaces[self.task],
+                None,
+                full_data,
+            )
+            if self.additional_metrics:
+                for additional_metric in self.additional_metrics:
+                    additional_metric.score(
+                        maxes,
+                        gold,
+                        self.vocabulary.inverse_namespaces[self.task],
+                        None,
+                        full_data,
+                    )
+            out_dict["loss"] = self.loss_weight * self.loss_function(logits, gold)
+        return out_dict
+
+    def get_output_labels(self, mlm_out, mask, gold=None, full_data=None):
+        logits = self.forward(mlm_out, mask, gold, full_data)["logits"]
+        if self.topn == 1:
+            maxes = torch.add(torch.argmax(logits[:, 1:], 1), 1)
+            return {
+                "sent_labels": [
+                    self.vocabulary.id2token(label_id, self.task) for label_id in maxes
+                ]
+            }
+        else:
+            labels = []
+            probs = []
+            class_probs = F.softmax(logits, -1)
+            for sent_scores in class_probs:
+                topn = min(self.nlabels - 1, self.topn)
+                topk = torch.topk(sent_scores[1:], topn)
+                labels.append(
+                    [
+                        self.vocabulary.id2token(label_id + 1, self.task)
+                        for label_id in topk.indices
+                    ]
+                )
+                probs.append([score.item() for score in topk.values])
+            return {"sent_labels": labels, "probs": probs}
+=================== machamp-nlp/machamp/model/machamp_decoder.py ===================
+import logging
+import torch
+
+logger = logging.getLogger(__name__)
+
+from machamp.metrics.metric import Metric
+
+
+class MachampDecoder(torch.nn.Module):
+    def __init__(self, task, vocabulary, loss_weight: float = 1.0, metric: str = 'avg_dist',  device: str = 'cpu', **kwargs):
+        super().__init__()
+
+        self.task = task
+        self.vocabulary = vocabulary
+        self.metric = Metric(metric)
+        self.loss_weight = loss_weight
+        self.device = device
+        
+        if "additional_metrics" in kwargs:
+            if type(kwargs["additional_metrics"]) == str:
+                self.additional_metrics = [Metric(kwargs["additional_metrics"])]
+            elif type(kwargs["additional_metrics"]) == list:
+                self.additional_metrics = [Metric(m) for m in kwargs["additional_metrics"]]
+            else:
+                logger.error('Error, additional_metrics ' + str(kwargs["additional_metrics"]) + ' is not a string nor a list of strings')
+                exit(1)
+        else:
+            self.additional_metrics = None
+
+    def reset_metrics(self):
+        self.metric.reset()
+        if self.additional_metrics:
+            for additional_metric in self.additional_metrics:
+                additional_metric.reset()
+
+    def get_metrics(self):
+        metric_scores = self.metric.get_scores()
+        if self.additional_metrics:
+            for additional_metric in self.additional_metrics:
+                additional_metric_scores = additional_metric.get_scores()
+                for key, value in additional_metric_scores.items():
+                    del value["sum"] # to ensure only the main metric is used
+                    metric_scores[key] = value
+        return metric_scores
+=================== machamp-nlp/machamp/metrics/hardcons.py ===================
+import torch
+
+
+class HardCons:
+    def __init__(self):
+        self.str = "hardcons"
+        self.metric_scores = {}
+        self.pair_predictions = {}
+        self.pair_golds = {}
+        self.pair_map = {
+            "EQUIVALENCE": "EQUIVALENCE",
+            "FORWARD_ENTAILMENT": "BACKWARD_ENTAILMENT",
+            "BACKWARD_ENTAILMENT": "FORWARD_ENTAILMENT",
+            "NEGATIVE_OTHER": "NEGATIVE_OTHER",
+        }
+
+    def score(self, preds, golds, vocabulary, mask=None, full_data=None):
+        if full_data is None:
+            raise ValueError(
+                "full_data is required for hardcons metric, but was not provided."
+            )
+        preds = torch.flatten(preds)
+        golds = torch.flatten(golds)
+        if mask is not None:
+            raise NotImplementedError(
+                "Masking is not implemented for hardcons metric. Please provide unmasked predictions and gold labels."
+            )
+
+        for i, instance_data in enumerate(full_data):
+            if i >= len(preds):
+                break
+
+            instance_id = instance_data[0]
+            pair_id = instance_data[1]
+            direction = instance_id.split("__")[-1]
+
+            pred = preds[i].item()
+            pred_label = vocabulary[pred]
+            gold = golds[i].item()
+            gold_label = vocabulary[gold]
+
+            if pair_id not in self.pair_predictions:
+                self.pair_predictions[pair_id] = {}
+                self.pair_golds[pair_id] = {}
+
+            self.pair_predictions[pair_id][direction] = pred_label
+            self.pair_golds[pair_id][direction] = gold_label
+
+    def reset(self):
+        self.pair_predictions = {}
+        self.pair_golds = {}
+        self.metric_scores = {}
+
+    def get_score(self):
+        total_pairs = 0
+        consistent_and_correct_pairs = 0
+
+        for pair_id, preds_dict in self.pair_predictions.items():
+            if "flipped" in preds_dict and "original" in preds_dict:
+                total_pairs += 1
+
+                if (
+                    self.pair_map.get(preds_dict["original"]) == preds_dict["flipped"]
+                    and preds_dict["original"] == self.pair_golds[pair_id]["original"]
+                    and preds_dict["flipped"] == self.pair_golds[pair_id]["flipped"]
+                ):
+                    consistent_and_correct_pairs += 1
+
+        if total_pairs == 0:
+            self.metric_scores[self.str] = 0.0
+        else:
+            self.metric_scores[self.str] = consistent_and_correct_pairs / total_pairs
+
+        self.metric_scores["sum"] = self.str
+        return self.metric_scores
+
+    def is_active(self):
+        return len(self.pair_predictions) > 0 and len(self.pair_golds) > 0
+=================== machamp-nlp/machamp/data/machamp_instance.py ===================
+from typing import List, Dict, Any
+
+import torch
+
+
+class MachampInstance:
+    def __init__(self,
+                 full_data: List[str],
+                 token_ids: torch.tensor,
+                 seg_ids: torch.tensor,
+                 golds: Dict[Any, torch.tensor],
+                 dataset: str,
+                 offsets: torch.tensor = None,
+                 no_unk_subwords: List[str] = None, 
+                 dataset_ids: List[int] = None):
+        """
+
+        Parameters
+        ----------
+        full_data: List[str]
+            The (gold annotated) data read from the input file.
+        token_ids: torch.tensor
+            A list of token_ids, these do not include the special start/end tokens.
+        seg_ids: torch.tensor
+            Segment id's, also called token_type_ids in the transformers 
+            library. Should have the same length as the token_ids.
+        golds: Dict[str, List]
+            A dictionary with annotation for each task (the name of the task is the 
+            key). The Lists can have different formats, depending on the type of task.
+        dataset: str
+            The name of the dataset from which this instance is read.
+        offsets: torch.tensor
+            The offsets of the words in the wordpiece list. These can be used to align
+            the wordpieces to the words and vice-versa.
+        no_unk_subwords: List[str]
+            The string representation of the subwords. If a subword == unk, this actually
+            kept the original string, so it is not always correctly obtainable from the
+            token_ids, hence we save it separately.
+        """
+        self.full_data = full_data
+        self.token_ids = token_ids
+        self.seg_ids = seg_ids
+        self.golds = golds
+        self.dataset = dataset
+        self.offsets = offsets
+        self.no_unk_subwords = no_unk_subwords
+        self.dataset_ids = dataset_ids
+
+    def __len__(self) -> int:
+        """
+        Defines the length of an instance as the amount of subwords
+
+        Returns
+        -------
+        length
+            The amount of subwords in this instance
+        """
+        return len(self.token_ids)
+
+    def __str__(self) -> str:
+        """
+        
+        """
+        fullstr = 'full_data ' + str(self.full_data) + '\n'
+        fullstr += "token_ids " + str(self.token_ids) + '\n'
+        fullstr += 'offsets ' + str(self.offsets) + '\n'
+        for task in self.golds:
+            fullstr += task + ' ' + str(self.golds[task]) + '\n'
+        return fullstr
+=================== machamp-nlp/machamp/readers/read_classification.py ===================
+import logging
+from typing import List
+
+import torch
+from transformers import AutoTokenizer
+
+from machamp.data.machamp_instance import MachampInstance
+from machamp.data.machamp_vocabulary import MachampVocabulary
+from machamp.utils import myutils
+
+logger = logging.getLogger(__name__)
+
+
+def lines2data(input_file: str, skip_first_line: bool = False):
+    """
+    Simply reads a tab-separated text file. Returns each line split
+    by a '\t' character.
+
+    Parameters
+    ----------
+    input_file: str
+        The path to the file to read.
+    skip_first_line: bool
+        In some csv/tsv files, the heads are included in the first row.
+        This option let you skip these.
+
+    Returns
+    -------
+    full_data: List[str]
+        A list with the columns read in the file. 
+    """
+    for line in open(input_file, mode='r', encoding='utf-8'):
+        if skip_first_line:
+            skip_first_line = False
+            continue
+        if len(line.strip()) < 2:
+            continue
+        tok = [part for part in line.strip('\n').split('\t')]
+        yield tok
+
+
+def read_classification(
+        dataset: str,
+        config: dict,
+        tokenizer: AutoTokenizer,
+        vocabulary: MachampVocabulary,
+        data_path: str,
+        is_train: bool,
+        max_sents: int,
+        max_words: int,
+        max_input_length: int):
+    """
+    Reads sentence level annotated files. We assume there is one sentence/
+    utterance in each line, and annotations are separated with tabs ('\t').
+
+    Parameters
+    ----------
+    dataset: str
+        The (unique) name of the dataset.
+    config: dict
+        The dataset configuration, with all defined parameters we need to 
+        read the file properly.
+    tokenizer: AutoTokenizer
+        The tokenizer to use (that should match the used MLM).
+    vocabulary: MachampVocabulary
+        The vocabularies for all tasks.
+    data_path: str
+        The path to read the data from
+    is_train: bool
+        Whether we are currrently training, important to know so that we can
+        expand the label vocabulary or not.
+    max_sents: int
+        The maximum number of sentences to read.
+    max_words: int
+        The maximum amount of words to read, rounds down.
+    max_input_length
+        The maximum amount of subwords to input to the encoder, not used here.
+
+    Returns
+    -------
+    data: List[Machamp.data.MachampInstance]
+        A list of instances, including tokenization, annotation etc.
+    """
+
+    data = []
+    if max_words != -1:
+        logger.error(
+            "max_words defined for a classification task, this is not supported, as we do not know what the words are")
+        exit(1)
+
+    sent_idxs = config['sent_idxs']
+    subword_counter = 0
+    unk_counter = 0
+    sent_counter = 0
+    test_tok = tokenizer.encode_plus('a', 'b')
+    start_token, end_token = myutils.get_special_tokens(tokenizer)
+    has_start_token = start_token != None
+    has_end_token = end_token != None
+    has_unk_token = tokenizer.unk_token != None
+    has_seg_ids = 'token_type_ids' in test_tok and 1 in test_tok['token_type_ids']
+
+    if is_train and 'dataset_embed_idx':
+        vocabulary.create_vocab('dataset_embeds', True)
+
+    if 'skip_first_line' not in config:
+        config['skip_first_line'] = False
+    for sent_counter, data_instance in enumerate(lines2data(data_path, config['skip_first_line'])):
+        if max_sents != -1 and sent_counter >= max_sents:
+            break
+        # We use the following format (depending on which special tokens the tokenizer uses)
+        # input: <CLS> sent1 <SEP> sent2 <SEP> sent3 ... <SEP>
+        # type_ids: 0 0 .. 1 1 .. 0 0 .. 1 1 ..
+        full_input = []
+        seg_ids = []
+        for counter, sent_idx in enumerate(sent_idxs):
+            if sent_idx >= len(data_instance):
+                logger.error(
+                    'line ' + dataset + ':' + str(sent_idx) + ' doesnt\'t contain enough columns, column ' + str(
+                        sent_idx) + ' is missing, should contain input.')
+                exit(1)
+            
+            encoding = tokenizer.encode(data_instance[sent_idx].strip(), add_special_tokens=False)
+            subword_counter += len(encoding)
+            if len(encoding) == 0:
+                logger.warning("empty sentence found in line " + str(
+                    sent_counter) + ', column ' + str(sent_idx) + ' replaced with UNK token')
+                if has_unk_token:
+                    encoding.append(tokenizer.unk_token_id)
+            # sentences are separated by the sep token (if any)
+            if tokenizer.sep_token_id != None and counter < len(sent_idxs) - 1:
+                encoding = encoding + [tokenizer.sep_token_id]
+
+            seg_ids.extend([counter % 2] * len(encoding))
+            full_input.extend(encoding)
+
+        if 'dataset_embed_idx' in config:
+            if config['dataset_embed_idx'] == -1:
+                dataset_ids_subwords = [vocabulary.token2id(dataset, 'dataset_embeds', is_train) for token in full_input]
+            else:
+                dataset_ids_subwords = [vocabulary.token2id(data_instance[config['dataset_embed_idx']], 'dataset_embeds', is_train) for token in full_input]
+
+        unk_counter += full_input.count(tokenizer.unk_token_id)
+        full_input = myutils.wrap_special_tokens(full_input, start_token, end_token)
+        # the special tokens get the segment id of their neighbour
+        if has_seg_ids:
+            seg_ids = seg_ids[:1] * has_start_token + seg_ids + seg_ids[-1:] * has_end_token
+        else:
+            seg_ids = [0] * len(full_input)
+        seg_ids = torch.tensor(seg_ids, dtype=torch.long)
+
+        dataset_ids_all = []
+        if 'dataset_embed_idx' in config:
+            dataset_ids_all = torch.zeros(len(full_input), dtype=torch.long)
+            if config['dataset_embed_idx'] == -1:
+                start = 0
+                if has_start_token:
+                    start = 1
+                for subword_idx, data_id in enumerate(dataset_ids_subwords):
+                    dataset_ids_all[subword_idx + start] = data_id
+
+        if sent_counter == 0 and is_train:
+            for task in config['tasks']:  # sep. loop for efficiency
+                vocabulary.create_vocab(task, True)
+        golds = {}
+        col_idxs = {}
+        for task in config['tasks']:
+            task_type = config['tasks'][task]['task_type']
+            if task_type == 'probdistr':
+                task_idxs = config['tasks'][task]['column_idxs']
+                col_idxs[task] = task_idxs
+                if task_idxs[-1] >= len(data_instance):
+                    if not is_train:
+                        continue
+                    else:
+                        logger.error('Annotation for task ' + task + ' is missing in ' + dataset + ':' + str(
+                            sent_counter) + ': ' + data_path)
+                        exit(1)
+
+                gold = [float(data_instance[idx]) for idx in task_idxs]
+            else: 
+                task_idx = config['tasks'][task]['column_idx']
+                col_idxs[task] = task_idx
+                # if we're not training we do not need annotation
+                if task_idx >= len(data_instance):
+                    if not is_train:
+                        continue
+                    else:
+                        logger.error('Annotation for task ' + task + ' is missing in ' + dataset + ':' + str(
+                            sent_counter) + ': ' + data_path)
+                        exit(1)
+                gold = data_instance[task_idx]
+                if task_type == 'regression':
+                    try:
+                        gold = float(gold)
+                    except ValueError:
+                        logger.error('Column ' + str(col_idxs[task]) + ' in ' + dataset + ':' + str(
+                            sent_idx) + " should have a float (for regression task)")
+                        exit(1)
+                elif task_type == 'multiclas':
+                    gold = torch.tensor([vocabulary.token2id(label, task, is_train) for label in gold.split('|')],
+                                    dtype=torch.long)
+                else:
+                    gold = vocabulary.token2id(gold, task, is_train)
+            golds[task] = gold
+
+        data.append(MachampInstance(data_instance, full_input, seg_ids, golds, dataset, dataset_ids=dataset_ids_all))
+    if is_train and max_sents != -1 and sent_counter < max_sents:
+        logger.warning('Maximum sentences was set to ' + str(max_sents) + ', but dataset only contains ' + str(
+            sent_counter) + ' sentences.')
+    if is_train and max_words != -1 and subword_counter < max_words:
+        logger.warning('Maximum (sub)words was set to ' + str(max_words) + ', but dataset only contains ' + str(
+            subword_counter) + ' subwords.')
+
+    logger.info('Stats ' + dataset + ' (' + data_path + '):')
+    logger.info('Lines:    {:,}'.format(sent_counter))
+    logger.info('Subwords: {:,}'.format(subword_counter))
+    logger.info('Unks:     {:,}'.format(unk_counter))
+    return data
+=================== machamp.py lines 125-200 ===================
+            self.dropout = torch.nn.Dropout(dropout)
+
+        self.start_token, self.end_token = myutils.get_special_tokens(tokenizer)
+        self.num_special_tokens = 2 - [self.end_token, self.start_token].count(None)
+        self.encoder = MachampEncoder(
+            self.mlm, max_input_length, self.end_token, self.start_token
+        )
+
+        self.decoders = torch.nn.ModuleDict()
+        self.scalars = torch.nn.ModuleDict()
+        self.layers = {}
+        for task, task_type in zip(self.tasks, self.task_types):
+
+            # should the scalars be done per uniq task/dataset combo?
+            # now they are done once if the tasks have the same name
+            for dataset in dataset_configs:
+                if task in dataset_configs[dataset]["tasks"]:
+                    break
+                if (
+                    task in dataset_configs[dataset]["tasks"]
+                    and "layers_to_use" not in dataset_configs[dataset]["tasks"][task]
+                ):
+                    dataset_configs[dataset]["tasks"][task]["layers_to_use"] = [
+                        -1
+                    ]  # not a great place for defaults
+                    # but the default is set in params.json, this is just for backwards compatability
+            # we pick the number of layers from the last dataset for this task!
+            num_layers = len(dataset_configs[dataset]["tasks"][task]["layers_to_use"])
+            if num_layers > 1:
+                self.scalars[task] = ScalarMix(num_layers)
+            else:
+                self.scalars[task] = None
+            self.layers[task] = dataset_configs[dataset]["tasks"][task]["layers_to_use"]
+
+            if task_type == "classification":
+                decoder_type = MachampClassificationDecoder
+            elif task_type == "probdistr":
+                decoder_type = MachampProbdistributionDecoder
+            elif task_type in ["seq", "string2string", "tok"]:
+                decoder_type = MachampSeqDecoder
+            elif task_type == "seq_bio":
+                decoder_type = MachampCRFDecoder
+            elif task_type == "dependency":
+                decoder_type = MachampDepDecoder
+            elif task_type == "regression":
+                decoder_type = MachampRegressionDecoder
+            elif task_type == "mlm":
+                decoder_type = MachampLMDecoder
+            elif task_type == "multiseq":
+                decoder_type = MachampMultiseqDecoder
+            elif task_type == "multiclas":
+                decoder_type = MachampMulticlasDecoder
+            else:
+                logger.error("Error, task_type " + task_type + " not implemented")
+                exit(1)
+
+            task_decoder_dropout = decoder_dropouts[task_type]
+            if task_type == "mlm":
+                # No decoder dropout here.
+                decoder = decoder_type(
+                    task,
+                    self.vocabulary,
+                    self.mlm_out_size,
+                    device,
+                    **self.dataset_configs[dataset]["tasks"][task]
+                )
+            else:
+                decoder = decoder_type(
+                    task,
+                    self.vocabulary,
+                    self.mlm_out_size,
+                    device,
+                    decoder_dropout=task_decoder_dropout,
+                    **self.dataset_configs[dataset]["tasks"][task]
+                )
+
+=================== machamp.py lines 355-500 ===================
+                mlm_out_token = self.dropout(mlm_out_token)
+
+        if "tok" in self.task_types:
+            mlm_out_tok = mlm_out
+            if self.start_token != None:
+                mlm_out_tok = mlm_out_tok[:, :, 1:, :]
+            if self.end_token != None:
+                mlm_out_tok = mlm_out_tok[:, :, :-1, :]
+            if self.dropout != None:
+                mlm_out_tok = self.dropout(mlm_out_tok)
+
+        # get loss from all decoders that have annotations
+        loss = 0.0
+        loss_dict = {}
+        if golds != {}:
+            for task, task_type in zip(self.tasks, self.task_types):
+                if (
+                    task not in golds and task + "-rels" not in golds
+                ):  # task not in current dataset
+                    continue
+                if task in task_masks:
+                    task_mask = task_masks[task]
+                if 1 not in task_mask:
+                    continue  # task not in current batch somehow
+
+                if (
+                    task_type == "mlm"
+                ):  # Not possible to apply scalar, already have predictions..
+                    mlm_out_task = mlm_preds
+                    if self.start_token != None:
+                        mlm_out_task = mlm_out_task[:, 1:, :]
+                    if self.end_token != None:
+                        mlm_out_task = mlm_out_task[:, :-1, :]
+                elif task_type in [
+                    "classification",
+                    "regression",
+                    "multiclas",
+                    "probdistr",
+                ]:
+                    mlm_out_task = myutils.apply_scalar(
+                        mlm_out_sent, self.layers[task], self.scalars[task]
+                    )
+                elif task_type == "tok":
+                    mlm_out_task = myutils.apply_scalar(
+                        mlm_out_tok, self.layers[task], self.scalars[task]
+                    )
+                else:
+                    mlm_out_task = myutils.apply_scalar(
+                        mlm_out_token, self.layers[task], self.scalars[task]
+                    )
+                mlm_out_task = mlm_out_task[task_mask]
+
+                if task_type == "dependency":
+                    golds_task = {
+                        "heads": golds[task + "-heads"][task_mask],
+                        "rels": golds[task + "-rels"][task_mask],
+                    }
+                else:
+                    golds_task = golds[task][task_mask]
+
+                task_word_mask = None
+                if task_type == "tok":
+                    task_word_mask = subword_mask[:, self.num_special_tokens :]
+                elif word_mask != None:
+                    task_word_mask = word_mask[task_mask]
+                if task_type == "classification":
+                    # If task is classification, pass the full_data to ClassificationDecoder, so it can compute softcons/hardcons
+                    out_dict = self.decoders[task].forward(
+                        mlm_out_task, task_word_mask, golds_task, full_data=full_data
+                    )
+                else:
+                    out_dict = self.decoders[task].forward(
+                        mlm_out_task, task_word_mask, golds_task
+                    )
+
+                loss += out_dict["loss"]
+                loss_dict[task] = out_dict["loss"].item()
+
+        return loss, mlm_out_token, mlm_out_sent, mlm_out_tok, mlm_preds, loss_dict
+
+    def get_output_labels(
+        self,
+        input_token_ids: torch.tensor,
+        golds: Dict[str, torch.tensor],
+        seg_ids: torch.tensor = None,
+        offsets: torch.tensor = None,
+        subword_mask: torch.tensor = None,
+        task_masks: Dict[str, torch.tensor] = None,
+        word_mask: Dict[str, torch.tensor] = None,
+        dataset_ids: torch.tensor = None,
+        raw_text: bool = False,
+        full_data: List[List[str]] = None,
+    ):
+        """
+        Run the forward pass, and convert the output indices to labels where
+        necessary.
+
+        Parameters
+        ----------
+        input_token_ids: torch.tensor
+            Tensor with wordpiece indices. shape=(batch_size,
+            max_sent_len_wordpieces).
+        golds: Dict[str, torch.tensor]
+            Dictionary with gold labels, keys are the task-names and values
+            are the gold labels, dimensions depend on the task-type.
+        seg_ids: torch.tensor = None
+            Segment id's, also called token_type_ids in the transformers
+            library. Should have the same dimension as input_token_ids:
+            (batch_size, max_sent_len_wordpieces).
+        offsets: torch.tensor = None
+            The indices of the wordpieces to use, these can be the first
+            or last wordpiece of each token. shape=(batch_size,
+            max_sent_len_words)
+        subword_mask: torch.tensor = None
+            Mask for the subwords to take into account,
+            shape=(batch_size, max_sent_len_subwords) filled with 1s and 0s.
+            Only relevant for tokenization task type.
+        task_masks: Dict[str, torch.tensor]
+            Masks for dependency parsing, crf and multiseq. For other tasks it
+            is not necessary for prediction, but only for scoring/loss, and it
+            is derived from gold. For multiseq it is impossible to derive from
+            gold, as 0 labels can be assigned, so we also need it.
+        dataset_ids: torch.tensor = None
+            Dataset ID's for the dataset embeddings (enabled with:
+            dataset_embed_idx).
+        raw_text:
+            No gold annotation available; means here that we predict for all
+            tasks.
+        full_data: List[List[str]] = None
+            The full data from the instances, needed for some metrics like hardcons.
+
+        Returns
+        -------
+        out_dict: Dict[str, List]
+            Dictionary with keys=tasks and the values are the list of
+            (lists of) the outputs for this task.
+        """
+        # Run transformer model on input
+        _, mlm_out_token, mlm_out_sent, mlm_out_tok, mlm_preds, _ = self.forward(
+            input_token_ids,
+            {},
+            seg_ids,
+            offsets,
+            subword_mask,
+            task_masks,
+            word_mask,
